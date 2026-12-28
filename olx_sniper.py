@@ -2,6 +2,7 @@ import json
 import os
 import time
 import requests
+from curl_cffi import requests as cffi_requests
 from google import genai
 
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
@@ -97,12 +98,16 @@ def analyze_offer(title, price, description):
 
 def check_olx():
     seen = load_seen()
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
 
     for config in SEARCH_CONFIGS:
         label = config["label"]
         try:
-            resp = requests.get(OLX_API_URL, params=config["params"], headers=headers, timeout=15)
+            resp = cffi_requests.get(
+                OLX_API_URL,
+                params=config["params"],
+                impersonate="chrome",
+                timeout=15
+            )
             resp.raise_for_status()
             offers = resp.json().get("data", [])
         except Exception as e:
