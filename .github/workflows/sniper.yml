@@ -1,0 +1,39 @@
+name: OLX Sniper
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Pobierz pliki
+        uses: actions/checkout@v4
+
+      - name: Ustaw Pythona
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Zainstaluj biblioteki
+        run: pip install requests google-genai
+
+      - name: Uruchom skaner
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python olx_sniper.py
+
+      - name: Zapisz historię sprawdzonych ogłoszeń
+        run: |
+          git config user.name "OLX Bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add seen_offers.json
+          git diff --staged --quiet || git commit -m "Update seen offers"
+          git push
