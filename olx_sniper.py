@@ -18,7 +18,16 @@ HISTORY_FILE = "seen_offers.json"
 MAX_HISTORY_SIZE = 5000
 
 MODEL_SITO = "gemini-3.5-flash-lite"
-MODEL_AUDYTOR = "gemini-3.5-flash"
+
+# Kaskada modeli Audytora: (nazwa_modelu, czy_włączyć_google_search)
+# Jeśli dany wariant ma limit: 0 na Free Tier lub 404, bot sam przełącza się na kolejny.
+AUDITOR_TIERS = [
+    ("gemini-3.5-flash", True),
+    ("gemini-3.5-flash", False),
+    ("gemini-2.5-flash", True),
+    ("gemini-2.5-flash", False),
+    ("gemini-3.5-flash-lite", False),
+]
 
 BATCH_SIZE = 15
 MAX_OFFER_AGE_HOURS = 24
@@ -134,6 +143,11 @@ def extract_json(text: str):
 def is_quota_error(err: Exception) -> bool:
     msg = str(err).upper()
     return "429" in msg or "RESOURCE_EXHAUSTED" in msg
+
+
+def is_unavailable_tier_error(err: Exception) -> bool:
+    msg = str(err).upper()
+    return any(k in msg for k in ("429", "RESOURCE_EXHAUSTED", "404", "NOT_FOUND", "400", "403", "UNSUPPORTED"))
 
 
 def extract_price(offer: dict) -> float | None:
@@ -253,14 +267,20 @@ OFERTY:
         return []
 
 
-# ==================== ETAP 2: AUDYTOR (GOOGLE SEARCH) ====================
+# ==================== ETAP 2: AUDYTOR (Z KASKADĄ ZAPASOWĄ) ====================
 
-def run_audytor(client: genai.Client, offer: dict) -> dict | None:
-    prompt = f"""Dzisiaj jest {TODAY_STR}. Jesteś surowym Audytorem (adwokatem diabła) dla flippera na OLX.
+def build_audytor_prompt(offer: dict, use_search: bool) -> str:
+    search_instruction = (
+        "OBOWIĄZKOWO UŻYJ WYSZUKIWARKI GOOGLE, aby sprawdzić:"
+        if use_search
+        else "Bądź skrajnie ostrożny i konserwatywny w wycenie — nie zawyżaj cen. Dokładnie zweryfikuj:"
+    )
+
+    return f"""Dzisiaj jest {TODAY_STR}. Jesteś surowym Audytorem (adwokatem diabła) dla flippera na OLX.
 Twoim zadaniem jest ZNALEŹĆ POWÓD, ŻEBY ODRZUCIĆ ofertę, a przepuścić tylko prawdziwe, płynne okazje.
 
-OBOWIĄZKOWO UŻYJ WYSZUKIWARKI GOOGLE, aby sprawdzić:
-1. Dokładną generację i model produktu (nie myl wersji np. Halo vs Halo+, starych DeLonghi Magnifica z nowymi, starych laptopów z nowymi).
+{search_instruction}
+1. Dokładną generację i model produktu (nie myl wersji np. Halo vs Halo+, starych ekspresów DeLonghi/Nivona z nowymi, starych laptopów z nowymi).
 2. Realne ceny sprzedaży używanych sztuk w Polsce (OLX / Allegro Lokalnie) oraz nowych na promocjach.
 3. Ważność gwarancji względem dzisiejszej daty ({TODAY_STR}) — jeśli data zakupu + 2 lata minęła, gwarancji NIE MA.
 
@@ -287,24 +307,53 @@ Zwróć WYŁĄCZNIE poprawny obiekt JSON bez dodatkowego tekstu:
   "reason": "1-2 konkretne zdania: realna płynność i główne ryzyko do sprawdzenia."
 }}"""
 
-    try:
-        resp = client.models.generate_content(
-            model=MODEL_AUDYTOR,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                tools=[types.Tool(google_search=types.GoogleSearch())],
-                temperature=0.1,
-            ),
-        )
-        result = extract_json(resp.text)
-        if result.get("scam_warning") and not offer["is_local"]:
-            result["approved"] = False
-        return result
-    except Exception as e:
-        if is_quota_error(e):
-            raise QuotaExceededError(str(e))
-        print(f"⚠️ Błąd Audytora dla ID {offer['id']}: {e}")
-        return None
+
+def run_audytor(client: genai.Client, offer: dict, disabled_tiers: set) -> dict | None:
+    last_quota_err = None
+
+    for tier in AUDITOR_TIERS:
+        if tier in disabled_tiers:
+            continue
+
+        model_name, use_search = tier
+        prompt = build_audytor_prompt(offer, use_search)
+
+        try:
+            if use_search:
+                cfg = types.GenerateContentConfig(
+                    tools=[types.Tool(google_search=types.GoogleSearch())],
+                    temperature=0.1,
+                )
+            else:
+                cfg = types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    temperature=0.1,
+                )
+
+            resp = client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+                config=cfg,
+            )
+            result = extract_json(resp.text)
+            result["auditor_used"] = f"{model_name}{' + Search' if use_search else ''}"
+            if result.get("scam_warning") and not offer["is_local"]:
+                result["approved"] = False
+            return result
+
+        except Exception as e:
+            short_err = str(e).replace("\n", " ")[:240]
+            print(f"   ⚠️ Wariant Audytora ({model_name}, search={use_search}) odrzucony: {short_err}")
+            if is_unavailable_tier_error(e):
+                disabled_tiers.add(tier)
+                if is_quota_error(e):
+                    last_quota_err = str(e)
+                continue
+            return None
+
+    if last_quota_err:
+        raise QuotaExceededError(last_quota_err)
+    return None
 
 
 # ==================== TELEGRAM ====================
@@ -323,15 +372,16 @@ def send_telegram(offer: dict, audit: dict) -> None:
     market_safe = html.escape(str(audit.get("market_value", "b/d")))
     profit_safe = html.escape(str(audit.get("net_profit", "b/d")))
     reason_safe = html.escape(str(audit.get("reason", "")))
+    auditor_safe = html.escape(str(audit.get("auditor_used", "Audytor")))
 
     text = (
         f"{scam_banner}"
         f"{offer['source_name']}\n"
         f"🔥 <b>OKAZJA:</b> {title_safe}\n"
         f"💰 <b>Cena:</b> {offer['price']} zł ({city_safe})\n"
-        f"📈 <b>Rynek (zweryfikowane):</b> {market_safe}\n"
+        f"📈 <b>Rynek:</b> {market_safe}\n"
         f"💵 <b>Zysk netto:</b> {profit_safe}\n"
-        f"🕵️ <b>Audytor:</b> {reason_safe}\n"
+        f"🕵️ <b>Audytor ({auditor_safe}):</b> {reason_safe}\n"
         f"🔗 {offer['url']}"
     )
 
@@ -358,6 +408,7 @@ def main():
     client = genai.Client(api_key=GEMINI_API_KEY)
     history_list = load_history()
     seen_ids = set(history_list)
+    disabled_auditor_tiers: set = set()
 
     to_analyze: list[dict] = []
     run_seen: set[str] = set()
@@ -396,13 +447,14 @@ def main():
             for offer in batch:
                 if offer["id"] in shortlisted_ids:
                     print(f"🕵️ Audytor sprawdza: {offer['title']} ({offer['price']} zł)...")
-                    audit = run_audytor(client, offer)
+                    audit = run_audytor(client, offer, disabled_auditor_tiers)
                     if audit and audit.get("approved"):
-                        print(f"   ✅ ZATWIERDZONE: {offer['title']}")
+                        print(f"   ✅ ZATWIERDZONE ({audit.get('auditor_used')}): {offer['title']}")
                         send_telegram(offer, audit)
                     else:
+                        used = audit.get("auditor_used", "brak") if audit else "błąd"
                         reason = audit.get("reason", "odrzucone") if audit else "błąd"
-                        print(f"   ❌ Odrzucone przez Audytora: {reason}")
+                        print(f"   ❌ Odrzucone ({used}): {reason}")
                     time.sleep(2)
 
             for offer in batch:
@@ -412,8 +464,8 @@ def main():
 
             time.sleep(2)
 
-    except QuotaExceededError:
-        print("🛑 Przekroczono limit Gemini API (429). Natychmiastowe przerwanie — nieprzeskanowane oferty czekają na kolejny cykl.")
+    except QuotaExceededError as e:
+        print(f"🛑 Przekroczono limit Gemini API (429): {str(e)[:300]}")
     finally:
         save_history(history_list)
         print(f"💾 Zapisano historię ({len(history_list)} ID). Koniec.")
