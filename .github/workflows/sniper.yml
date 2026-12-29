@@ -8,9 +8,14 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: olx-sniper
+  cancel-in-progress: false
+
 jobs:
   scan:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Pobierz pliki
         uses: actions/checkout@v4
@@ -21,7 +26,7 @@ jobs:
           python-version: '3.11'
 
       - name: Zainstaluj biblioteki
-        run: pip install curl_cffi requests google-genai
+        run: pip install curl_cffi google-genai
 
       - name: Uruchom skaner
         env:
