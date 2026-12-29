@@ -20,11 +20,9 @@ MAX_HISTORY_SIZE = 5000
 MODEL_SITO = "gemini-3.5-flash-lite"
 
 # Kaskada modeli Audytora: (nazwa_modelu, czy_włączyć_google_search)
-# Jeśli dany wariant ma limit: 0 na Free Tier lub 404, bot sam przełącza się na kolejny.
 AUDITOR_TIERS = [
-    ("gemini-3.5-flash", True),
-    ("gemini-3.5-flash", False),
     ("gemini-2.5-flash", True),
+    ("gemini-3.5-flash", False),
     ("gemini-2.5-flash", False),
     ("gemini-3.5-flash-lite", False),
 ]
@@ -145,6 +143,11 @@ def is_quota_error(err: Exception) -> bool:
     return "429" in msg or "RESOURCE_EXHAUSTED" in msg
 
 
+def is_transient_error(err: Exception) -> bool:
+    msg = str(err).upper()
+    return any(k in msg for k in ("503", "UNAVAILABLE", "OVERLOADED", "500", "INTERNAL"))
+
+
 def is_unavailable_tier_error(err: Exception) -> bool:
     msg = str(err).upper()
     return any(k in msg for k in ("429", "RESOURCE_EXHAUSTED", "404", "NOT_FOUND", "400", "403", "UNSUPPORTED"))
@@ -227,7 +230,7 @@ def prefilter_offer(raw: dict, source: dict) -> dict | None:
 
 # ==================== ETAP 1: SITO (PACZKI PO 15) ====================
 
-def run_sito(client: genai.Client, batch: list[dict]) -> list[str]:
+def run_sito(client: genai.Client, batch: list[dict]) -> tuple[bool, list[str]]:
     items_block = []
     for o in batch:
         items_block.append(
@@ -249,22 +252,28 @@ Zwróć wyłącznie JSON w formacie: {{"candidates": ["ID1", "ID2"]}}. Jeśli ni
 OFERTY:
 """ + "\n".join(items_block)
 
-    try:
-        resp = client.models.generate_content(
-            model=MODEL_SITO,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                temperature=0.1,
-            ),
-        )
-        data = extract_json(resp.text)
-        return [str(x) for x in data.get("candidates", [])]
-    except Exception as e:
-        if is_quota_error(e):
-            raise QuotaExceededError(str(e))
-        print(f"⚠️ Błąd Sita: {e}")
-        return []
+    for attempt in range(2):
+        try:
+            resp = client.models.generate_content(
+                model=MODEL_SITO,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    temperature=0.1,
+                ),
+            )
+            data = extract_json(resp.text)
+            return True, [str(x) for x in data.get("candidates", [])]
+        except Exception as e:
+            if is_quota_error(e):
+                raise QuotaExceededError(str(e))
+            if is_transient_error(e) and attempt == 0:
+                print("   ⏳ Sito przeciążone (503) — ponawiam za 3s...")
+                time.sleep(3)
+                continue
+            print(f"⚠️ Błąd Sita: {str(e)[:200]}")
+            return False, []
+    return False, []
 
 
 # ==================== ETAP 2: AUDYTOR (Z KASKADĄ ZAPASOWĄ) ====================
@@ -309,7 +318,7 @@ Zwróć WYŁĄCZNIE poprawny obiekt JSON bez dodatkowego tekstu:
 
 
 def run_audytor(client: genai.Client, offer: dict, disabled_tiers: set) -> dict | None:
-    last_quota_err = None
+    lite_quota_hit = False
 
     for tier in AUDITOR_TIERS:
         if tier in disabled_tiers:
@@ -318,41 +327,50 @@ def run_audytor(client: genai.Client, offer: dict, disabled_tiers: set) -> dict 
         model_name, use_search = tier
         prompt = build_audytor_prompt(offer, use_search)
 
-        try:
-            if use_search:
-                cfg = types.GenerateContentConfig(
-                    tools=[types.Tool(google_search=types.GoogleSearch())],
-                    temperature=0.1,
+        for attempt in range(2):
+            try:
+                if use_search:
+                    cfg = types.GenerateContentConfig(
+                        tools=[types.Tool(google_search=types.GoogleSearch())],
+                        temperature=0.1,
+                    )
+                else:
+                    cfg = types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        temperature=0.1,
+                    )
+
+                resp = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=cfg,
                 )
-            else:
-                cfg = types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    temperature=0.1,
-                )
+                result = extract_json(resp.text)
+                result["auditor_used"] = f"{model_name}{' + Search' if use_search else ''}"
+                if result.get("scam_warning") and not offer["is_local"]:
+                    result["approved"] = False
+                return result
 
-            resp = client.models.generate_content(
-                model=model_name,
-                contents=prompt,
-                config=cfg,
-            )
-            result = extract_json(resp.text)
-            result["auditor_used"] = f"{model_name}{' + Search' if use_search else ''}"
-            if result.get("scam_warning") and not offer["is_local"]:
-                result["approved"] = False
-            return result
+            except Exception as e:
+                short_err = str(e).replace("\n", " ")[:240]
+                if is_transient_error(e):
+                    if attempt == 0:
+                        print(f"   ⏳ Przeciążenie ({model_name}, 503) — ponawiam za 3s...")
+                        time.sleep(3)
+                        continue
+                    print(f"   ⚠️ Wariant ({model_name}, search={use_search}) przeciążony — przechodzę niżej.")
+                    break
 
-        except Exception as e:
-            short_err = str(e).replace("\n", " ")[:240]
-            print(f"   ⚠️ Wariant Audytora ({model_name}, search={use_search}) odrzucony: {short_err}")
-            if is_unavailable_tier_error(e):
-                disabled_tiers.add(tier)
-                if is_quota_error(e):
-                    last_quota_err = str(e)
-                continue
-            return None
+                print(f"   ⚠️ Wariant ({model_name}, search={use_search}) odrzucony: {short_err}")
+                if is_unavailable_tier_error(e):
+                    disabled_tiers.add(tier)
+                    if model_name == MODEL_SITO and is_quota_error(e):
+                        lite_quota_hit = True
+                    break
+                return None
 
-    if last_quota_err:
-        raise QuotaExceededError(last_quota_err)
+    if lite_quota_hit:
+        raise QuotaExceededError("Wyczerpano dzienny limit także dla modelu zapasowego.")
     return None
 
 
@@ -441,24 +459,34 @@ def main():
             batch = to_analyze[i : i + BATCH_SIZE]
             print(f"📦 Sito: analizuję paczkę {i // BATCH_SIZE + 1} ({len(batch)} ofert)...")
 
-            shortlisted_ids = set(run_sito(client, batch))
+            sito_ok, shortlisted = run_sito(client, batch)
+            if not sito_ok:
+                print("   ⚠️ Paczka pominięta przez błąd Sita — wróci w kolejnym cyklu.")
+                continue
+
+            shortlisted_ids = set(shortlisted)
             print(f"   → Sito przepuściło do Audytora: {len(shortlisted_ids)} szt.")
+
+            failed_audit_ids: set[str] = set()
 
             for offer in batch:
                 if offer["id"] in shortlisted_ids:
                     print(f"🕵️ Audytor sprawdza: {offer['title']} ({offer['price']} zł)...")
                     audit = run_audytor(client, offer, disabled_auditor_tiers)
-                    if audit and audit.get("approved"):
+                    if audit is None:
+                        print("   ⚠️ Audyt nieudany — oferta wróci w kolejnym cyklu.")
+                        failed_audit_ids.add(offer["id"])
+                    elif audit.get("approved"):
                         print(f"   ✅ ZATWIERDZONE ({audit.get('auditor_used')}): {offer['title']}")
                         send_telegram(offer, audit)
                     else:
-                        used = audit.get("auditor_used", "brak") if audit else "błąd"
-                        reason = audit.get("reason", "odrzucone") if audit else "błąd"
+                        used = audit.get("auditor_used", "brak")
+                        reason = audit.get("reason", "odrzucone")
                         print(f"   ❌ Odrzucone ({used}): {reason}")
                     time.sleep(2)
 
             for offer in batch:
-                if offer["id"] not in seen_ids:
+                if offer["id"] not in seen_ids and offer["id"] not in failed_audit_ids:
                     seen_ids.add(offer["id"])
                     history_list.append(offer["id"])
 
