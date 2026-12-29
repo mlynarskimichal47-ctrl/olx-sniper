@@ -21,11 +21,13 @@ MODEL_SITO = "gemini-3.5-flash-lite"
 
 # Kaskada modeli Audytora: (nazwa_modelu, czy_włączyć_google_search)
 AUDITOR_TIERS = [
-    ("gemini-2.5-flash", True),
     ("gemini-3.5-flash", False),
-    ("gemini-2.5-flash", False),
+    ("gemini-3.5-flash-lite", True),
     ("gemini-3.5-flash-lite", False),
 ]
+
+# Przerwy (w sekundach) między ponowieniami przy błędach 503/500
+RETRY_DELAYS = (3, 7, 15)
 
 BATCH_SIZE = 15
 MAX_OFFER_AGE_HOURS = 24
@@ -145,7 +147,7 @@ def is_quota_error(err: Exception) -> bool:
 
 def is_transient_error(err: Exception) -> bool:
     msg = str(err).upper()
-    return any(k in msg for k in ("503", "UNAVAILABLE", "OVERLOADED", "500", "INTERNAL"))
+    return any(k in msg for k in ("503", "UNAVAILABLE", "OVERLOADED", "500", "INTERNAL", "DEADLINE_EXCEEDED"))
 
 
 def is_unavailable_tier_error(err: Exception) -> bool:
@@ -252,7 +254,7 @@ Zwróć wyłącznie JSON w formacie: {{"candidates": ["ID1", "ID2"]}}. Jeśli ni
 OFERTY:
 """ + "\n".join(items_block)
 
-    for attempt in range(2):
+    for attempt in range(len(RETRY_DELAYS) + 1):
         try:
             resp = client.models.generate_content(
                 model=MODEL_SITO,
@@ -267,16 +269,17 @@ OFERTY:
         except Exception as e:
             if is_quota_error(e):
                 raise QuotaExceededError(str(e))
-            if is_transient_error(e) and attempt == 0:
-                print("   ⏳ Sito przeciążone (503) — ponawiam za 3s...")
-                time.sleep(3)
+            if is_transient_error(e) and attempt < len(RETRY_DELAYS):
+                wait_s = RETRY_DELAYS[attempt]
+                print(f"   ⏳ Sito przeciążone (503) — ponawiam za {wait_s}s...")
+                time.sleep(wait_s)
                 continue
             print(f"⚠️ Błąd Sita: {str(e)[:200]}")
             return False, []
     return False, []
 
 
-# ==================== ETAP 2: AUDYTOR (Z KASKADĄ ZAPASOWĄ) ====================
+# ==================== ETAP 2: AUDYTOR (Z KASKADĄ I BACKOFFEM) ====================
 
 def build_audytor_prompt(offer: dict, use_search: bool) -> str:
     search_instruction = (
@@ -318,7 +321,7 @@ Zwróć WYŁĄCZNIE poprawny obiekt JSON bez dodatkowego tekstu:
 
 
 def run_audytor(client: genai.Client, offer: dict, disabled_tiers: set) -> dict | None:
-    lite_quota_hit = False
+    base_lite_quota_hit = False
 
     for tier in AUDITOR_TIERS:
         if tier in disabled_tiers:
@@ -327,7 +330,7 @@ def run_audytor(client: genai.Client, offer: dict, disabled_tiers: set) -> dict 
         model_name, use_search = tier
         prompt = build_audytor_prompt(offer, use_search)
 
-        for attempt in range(2):
+        for attempt in range(len(RETRY_DELAYS) + 1):
             try:
                 if use_search:
                     cfg = types.GenerateContentConfig(
@@ -354,23 +357,23 @@ def run_audytor(client: genai.Client, offer: dict, disabled_tiers: set) -> dict 
             except Exception as e:
                 short_err = str(e).replace("\n", " ")[:240]
                 if is_transient_error(e):
-                    if attempt == 0:
-                        print(f"   ⏳ Przeciążenie ({model_name}, 503) — ponawiam za 3s...")
-                        time.sleep(3)
+                    if attempt < len(RETRY_DELAYS):
+                        wait_s = RETRY_DELAYS[attempt]
+                        print(f"   ⏳ Przeciążenie ({model_name}, 503) — ponawiam za {wait_s}s...")
+                        time.sleep(wait_s)
                         continue
-                    print(f"   ⚠️ Wariant ({model_name}, search={use_search}) przeciążony — przechodzę niżej.")
+                    print(f"   ⚠️ Wariant ({model_name}, search={use_search}) nadal przeciążony — przechodzę niżej.")
                     break
 
                 print(f"   ⚠️ Wariant ({model_name}, search={use_search}) odrzucony: {short_err}")
                 if is_unavailable_tier_error(e):
                     disabled_tiers.add(tier)
-                    if model_name == MODEL_SITO and is_quota_error(e):
-                        lite_quota_hit = True
-                    break
-                return None
+                    if model_name == MODEL_SITO and not use_search and is_quota_error(e):
+                        base_lite_quota_hit = True
+                break
 
-    if lite_quota_hit:
-        raise QuotaExceededError("Wyczerpano dzienny limit także dla modelu zapasowego.")
+    if base_lite_quota_hit:
+        raise QuotaExceededError("Wyczerpano dzienny limit dla modelu zapasowego.")
     return None
 
 
