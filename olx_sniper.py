@@ -1,5 +1,6 @@
 import os
 import re
+import html
 import json
 import time
 from datetime import datetime, timezone, timedelta
@@ -13,12 +14,10 @@ GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
 
-# Dopasuj nazwę pliku do tej, którą commitujesz w swoim pliku .github/workflows/*.yml
 HISTORY_FILE = "seen_offers.json"
 MAX_HISTORY_SIZE = 5000
 
 MODEL_SITO = "gemini-3.5-flash-lite"
-# Mocniejszy model z wyszukiwaniem Google. Jeśli w AI Studio ma inne ID (np. gemini-2.5-flash), zmień tu:
 MODEL_AUDYTOR = "gemini-3.5-flash"
 
 BATCH_SIZE = 15
@@ -28,15 +27,13 @@ MAX_PRICE = 5000
 
 TODAY_STR = datetime.now().strftime("%Y-%m-%d")
 
-# Źródła skanowania: wąskie, płynne kategorie w Polsce + szerszy skan lokalny
 SOURCES = [
     {
         "name": "📍 LOKALNIE (Lublin +30km)",
         "is_local": True,
-        # <<< WPISZ tu dokładny city_id Lublina ze swojego poprzedniego olx_sniper.py
         "url": (
             f"https://www.olx.pl/api/v1/offers/?offset=0&limit=40"
-            f"&city_id=WPISZ_CITY_ID_LUBLINA&distance=30"
+            f"&city_id=10119&distance=30"
             f"&owner_type=private&sort_by=created_at:desc"
             f"&filter_float_price:from={MIN_PRICE}&filter_float_price:to={MAX_PRICE}"
         ),
@@ -81,7 +78,6 @@ SOURCES = [
 
 # ==================== TWARDE FILTRY PYTHON ====================
 
-# Zbanowane kategorie po CID w adresie URL:
 # CID5=Motoryzacja, CID87=Moda/Zegarki, CID751=Muzyka/Instrumenty, CID628=Dom i Ogród
 BANNED_URL_CIDS = ("-CID5-", "-CID87-", "-CID751-", "-CID628-")
 
@@ -96,7 +92,6 @@ BLACKLIST_KEYWORDS = (
     "wystawiamy fv", "wystawiam fv", "faktura vat 23", "lombard", "komis",
 )
 
-# Kody magazynowe handlarzy w stylu KM_R3-29_A0918 / HAM_R87-2_B0304
 DEALER_SKU_REGEX = re.compile(r"\b[A-Z]{2,5}_[A-Z0-9]+-[A-Z0-9]+_[A-Z0-9]+\b")
 
 
@@ -164,9 +159,6 @@ def is_offer_fresh(created_time_str: str) -> bool:
 
 
 def fetch_offers(url: str) -> list[dict]:
-    if "WPISZ_CITY_ID" in url:
-        print("⚠️ Pominięto lokalne źródło — wpisz city_id Lublina w SOURCES.")
-        return []
     try:
         resp = cf_requests.get(url, impersonate="chrome", timeout=20)
         if resp.status_code != 200:
@@ -179,11 +171,9 @@ def fetch_offers(url: str) -> list[dict]:
 
 
 def prefilter_offer(raw: dict, source: dict) -> dict | None:
-    # 1. Wyłącznie osoby prywatne
     if raw.get("business") is True:
         return None
 
-    # 2. Tylko świeże ogłoszenia (bez odświeżanych leżaków)
     if not is_offer_fresh(raw.get("created_time", "")):
         return None
 
@@ -191,20 +181,16 @@ def prefilter_offer(raw: dict, source: dict) -> dict | None:
     title = (raw.get("title") or "").strip()
     desc = clean_html(raw.get("description", ""))
 
-    # 3. Ban kategorii po CID w linku
     if any(cid in url for cid in BANNED_URL_CIDS):
         return None
 
-    # 4. Z kategorii Dla dzieci (CID88) przepuszczamy wyłącznie LEGO
     if "-CID88-" in url and "lego" not in title.lower():
         return None
 
-    # 5. Widełki cenowe
     price = extract_price(raw)
     if price is None or price < MIN_PRICE or price > MAX_PRICE:
         return None
 
-    # 6. Czarna lista słów i kody magazynowe handlarzy
     full_text_lower = f"{title} {desc}".lower()
     if any(word in full_text_lower for word in BLACKLIST_KEYWORDS):
         return None
@@ -238,7 +224,7 @@ def run_sito(client: genai.Client, batch: list[dict]) -> list[str]:
     prompt = f"""Dzisiaj jest {TODAY_STR}. Jesteś pierwszym sitem dla flippera elektroniki, konsol, kart graficznych, markowego audio/AGD i drogich zestawów LEGO w Polsce.
 Przejrzyj listę ofert z OLX i wybierz WYŁĄCZNIE te ID, które wyglądają na realną okazję cenową (min. 25-30% poniżej realnej ceny rynkowej używek i min. 200 zł zysku).
 
-ODRZUCAAJ BEZWZGLĘDNIE:
+ODRZUCAJ BEZWZGLĘDNIE:
 - stare laptopy biznesowe/poleasingowe (poniżej 10. generacji Intela, bez mocnego GPU),
 - sprzęt estradowy, budowlany B2B (np. niwelatory Hilti), elektronarzędzia sieciowe,
 - niszowe akcesoria, części, stare gry z rysami, stare podstawowe ekspresy,
@@ -282,7 +268,7 @@ KRYTERIA ODRZUCENIA (ustaw approved=false):
 - Zysk NETTO po doliczeniu 5% Pakietu Ochronnego i 25 zł wysyłki jest mniejszy niż 200 zł LUB marża netto jest mniejsza niż 25%.
 - Niska płynność / wąska nisza / sprzęt B2B bez faktury (np. Hilti Nuron, sprzęt estradowy) / ryzyko kradzieży lub leasingu.
 - Sprzęt z wadami wizualnymi/technicznymi przy gabarycie, zużyte filtry/baterie, stare poleasingowe laptopy.
-- Oszustwo (SCAM): opis brzmi jak tłumaczenie z niemieckiego Kleinanzeigen, sprzeczności (stan "Nowe" przy złożonym LEGO, "wysyłka na mój koszt" przy absurdanie niskiej cenie wycofanego LEGO).
+- Oszustwo (SCAM): opis brzmi jak tłumaczenie z niemieckiego Kleinanzeigen, sprzeczności (stan "Nowe" przy złożonym LEGO, "wysyłka na mój koszt" przy absurdalnie niskiej cenie wycofanego LEGO).
   * WYJĄTEK DLA SCAMU: jeśli oferta jest LOKALNA ({offer['is_local']}), a cena jest wybitna mimo podejrzenia scamu, możesz ją przepuścić z flagą "scam_warning": true (do weryfikacji wyłącznie przy odbiorze osobistym za gotówkę). Jeśli oferta NIE jest lokalna i pachnie scamem -> ZAWSZE approved=false.
 
 OFERTA DO AUDYTU:
@@ -311,7 +297,6 @@ Zwróć WYŁĄCZNIE poprawny obiekt JSON bez dodatkowego tekstu:
             ),
         )
         result = extract_json(resp.text)
-        # Twarda blokada ogólnopolskich scamów
         if result.get("scam_warning") and not offer["is_local"]:
             result["approved"] = False
         return result
@@ -333,19 +318,25 @@ def send_telegram(offer: dict, audit: dict) -> None:
     if audit.get("scam_warning"):
         scam_banner = "⚠️ <b>PODEJRZENIE SCAMU — TYLKO ODBIÓR OSOBISTY ZA GOTÓWKĘ!</b>\n\n"
 
+    title_safe = html.escape(offer["title"])
+    city_safe = html.escape(offer["city"])
+    market_safe = html.escape(str(audit.get("market_value", "b/d")))
+    profit_safe = html.escape(str(audit.get("net_profit", "b/d")))
+    reason_safe = html.escape(str(audit.get("reason", "")))
+
     text = (
         f"{scam_banner}"
         f"{offer['source_name']}\n"
-        f"🔥 <b>OKAZJA:</b> {offer['title']}\n"
-        f"💰 <b>Cena:</b> {offer['price']} zł ({offer['city']})\n"
-        f"📈 <b>Rynek (zweryfikowane):</b> {audit.get('market_value', 'b/d')}\n"
-        f"💵 <b>Zysk netto:</b> {audit.get('net_profit', 'b/d')}\n"
-        f"🕵️ <b>Audytor:</b> {audit.get('reason', '')}\n"
+        f"🔥 <b>OKAZJA:</b> {title_safe}\n"
+        f"💰 <b>Cena:</b> {offer['price']} zł ({city_safe})\n"
+        f"📈 <b>Rynek (zweryfikowane):</b> {market_safe}\n"
+        f"💵 <b>Zysk netto:</b> {profit_safe}\n"
+        f"🕵️ <b>Audytor:</b> {reason_safe}\n"
         f"🔗 {offer['url']}"
     )
 
     try:
-        cf_requests.post(
+        resp = cf_requests.post(
             f"[https://api.telegram.org/bot](https://api.telegram.org/bot){TELEGRAM_TOKEN}/sendMessage",
             json={
                 "chat_id": TELEGRAM_CHAT_ID,
@@ -355,6 +346,8 @@ def send_telegram(offer: dict, audit: dict) -> None:
             },
             timeout=15,
         )
+        if resp.status_code != 200:
+            print(f"⚠️ Błąd Telegram HTTP {resp.status_code}: {resp.text[:200]}")
     except Exception as e:
         print(f"⚠️ Błąd wysyłki na Telegram: {e}")
 
@@ -383,7 +376,6 @@ def main():
 
             cleaned = prefilter_offer(raw, source)
             if cleaned is None:
-                # Odrzucone przez twarde filtry Pythona — zapisujemy, żeby nie mielić ponownie
                 seen_ids.add(oid)
                 history_list.append(oid)
             else:
@@ -413,7 +405,6 @@ def main():
                         print(f"   ❌ Odrzucone przez Audytora: {reason}")
                     time.sleep(2)
 
-            # Zapisujemy ID dopiero PO udanej analizie paczki (brak utraty ofert przy błędzie 429)
             for offer in batch:
                 if offer["id"] not in seen_ids:
                     seen_ids.add(offer["id"])
